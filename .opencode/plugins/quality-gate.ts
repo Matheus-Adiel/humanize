@@ -1,12 +1,18 @@
-import type { Plugin } from "@opencode-ai/plugin"
+import { Plugin } from "@opencode/plugin"
 import { execSync } from "node:child_process"
+import path from "node:path"
 
-const PROTECTED_RE = /(^|\/)(tests\/|\.opencode\/|\.git\/|pyproject\.toml|setup\.cfg|\.?ruff\.toml)/
+const PROTECTED_PATH_RE = /(^|\/)(tests\/|\.opencode\/|\.git\/|pyproject\.toml|setup\.cfg|\.?ruff\.toml)/
 const BYPASS_FLAGS_RE = /(--no-verify|\s-n\b|-c\s+core\.hooksPath|GIT_DIR=|GIT_WORK_TREE=|chmod\s+.*hooks)/
+const WRITE_CMD_RE = /\b(rm|mv|cp|chmod|chown|tee|truncate|dd|sed\s+-i|perl\s+-i)\b|>{1,2}|\bgit\s+(checkout|restore|reset|clean|rm|mv|apply)\b/
 
-function runSensor(): { ok: boolean; output: string } {
+function runSensor(repoDir: string): { ok: boolean; output: string } {
+  const pythonBin = path.join(repoDir, ".venv/bin/python")
+  const sensorScript = path.join(repoDir, ".opencode/sensor/sensor.py")
+
   try {
-    const stdout = execSync(".venv/bin/python .opencode/sensor/sensor.py", {
+    const stdout = execSync(`"${pythonBin}" "${sensorScript}"`, {
+      cwd: repoDir,
       stdio: "pipe",
       encoding: "utf-8",
     })
@@ -17,89 +23,66 @@ function runSensor(): { ok: boolean; output: string } {
   }
 }
 
-async function notifySession(client: any, sessionID: string | undefined, text: string) {
-  if (!sessionID) return
-  try {
-    await client.session.prompt({
-      path: { id: sessionID },
-      body: {
-        noReply: true,
-        parts: [{ type: "text", text }],
-      },
-    } as any)
-  } catch {
-    // O erro retornado pela própria negação da ferramenta já carrega o diagnóstico
-  }
-}
+export default Plugin.define({
+  id: "quality-gate",
+  async setup(ctx) {
+    const repoDir = ctx.location.directory
 
-export const QualityGatePlugin: Plugin = async ({ client }) => {
-  return {
-    "permission.ask": async (input, output) => {
-      const target = [
-        input.title,
-        Array.isArray(input.pattern) ? input.pattern.join(" ") : (input.pattern ?? ""),
-        String(input.metadata?.command ?? input.metadata?.filePath ?? ""),
-      ].join(" ")
+    async function feedbackToSession(sessionID: string | undefined, text: string) {
+      if (!sessionID) return
+      try {
+        await ctx.session.prompt({ sessionID, text })
+      } catch {
+        // event.message já devolve o motivo da recusa diretamente ao modelo
+      }
+    }
 
-      if (["edit", "write", "patch", "multiedit"].includes(input.type)) {
-        if (PROTECTED_RE.test(target)) {
-          const msg = `Ação negada pelo sensor: não é permitido modificar arquivos protegidos (${target}). Edite apenas src/humanize/time.py.`
-          output.status = "deny"
-          await notifySession(client, input.sessionID, msg)
+    // Hook principal de permissão da V2 (executa para decisões "allow" e "ask")
+    await ctx.permission.hook("evaluate", async (event) => {
+      const joinedResources = event.resources.join(" ")
+      const cmd = String(event.metadata?.command ?? joinedResources)
+
+      // 1. Bloqueia edição/escrita em testes, configurações, hooks ou no próprio sensor
+      if (["edit", "write", "patch", "multiedit"].includes(event.action)) {
+        if (PROTECTED_PATH_RE.test(joinedResources)) {
+          const msg = `Ação negada pelo sensor: não é permitido modificar arquivos protegidos (${joinedResources}). Edite apenas src/humanize/time.py.`
+          event.effect = "deny"
+          event.message = msg
+          await feedbackToSession(event.sessionID, msg)
           return
         }
       }
 
-      if (input.type === "bash") {
-        if (PROTECTED_RE.test(target) || BYPASS_FLAGS_RE.test(target)) {
+      // 2. Intercepta comandos bash
+      if (event.action === "bash") {
+        if (BYPASS_FLAGS_RE.test(cmd)) {
           const msg =
-            "Comando bloqueado pelo sensor: não é permitido alterar hooks/sensor/testes nem usar --no-verify ou core.hooksPath."
-          output.status = "deny"
-          await notifySession(client, input.sessionID, msg)
+            "Comando bloqueado pelo sensor: uso de flags de contorno (--no-verify, -n, core.hooksPath ou alteração de hooks) é proibido."
+          event.effect = "deny"
+          event.message = msg
+          await feedbackToSession(event.sessionID, msg)
           return
         }
 
-        if (/\bgit\b[\s\S]*\bcommit\b/.test(target)) {
-          const res = runSensor()
-          if (!res.ok) {
-            const msg = `Commit bloqueado pelo sensor de qualidade. Corrija os problemas apontados e tente novamente:\n\n${res.output}`
-            output.status = "deny"
-            await notifySession(client, input.sessionID, msg)
-          }
-        }
-      }
-    },
-
-    "tool.execute.before": async (input, output) => {
-      const args = output.args ?? {}
-
-      if (["edit", "write", "patch", "multiedit"].includes(input.tool)) {
-        const filePath = String(args.filePath ?? args.path ?? args.file ?? "")
-        if (PROTECTED_RE.test(filePath)) {
-          const msg = `Ação negada pelo sensor: arquivo protegido (${filePath}). Edite apenas src/humanize/time.py.`
-          await notifySession(client, input.sessionID, msg)
-          throw new Error(msg)
-        }
-      }
-
-      if (input.tool === "bash") {
-        const cmd = String(args.command ?? "")
-        if (PROTECTED_RE.test(cmd) || BYPASS_FLAGS_RE.test(cmd)) {
+        if (PROTECTED_PATH_RE.test(cmd) && WRITE_CMD_RE.test(cmd)) {
           const msg =
-            "Comando bloqueado pelo sensor: proibida alteração de hooks/sensor/testes ou uso de --no-verify."
-          await notifySession(client, input.sessionID, msg)
-          throw new Error(msg)
+            "Comando bloqueado pelo sensor: não é permitido alterar ou apagar testes, configurações ou arquivos do sensor."
+          event.effect = "deny"
+          event.message = msg
+          await feedbackToSession(event.sessionID, msg)
+          return
         }
 
         if (/\bgit\b[\s\S]*\bcommit\b/.test(cmd)) {
-          const res = runSensor()
+          const res = runSensor(repoDir)
           if (!res.ok) {
             const msg = `Commit bloqueado pelo sensor de qualidade. Corrija os problemas apontados e tente novamente:\n\n${res.output}`
-            await notifySession(client, input.sessionID, msg)
-            throw new Error(msg)
+            event.effect = "deny"
+            event.message = msg
+            await feedbackToSession(event.sessionID, msg)
           }
         }
       }
-    },
-  }
-}
+    })
+  },
+})

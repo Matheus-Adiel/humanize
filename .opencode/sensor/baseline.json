@@ -1,0 +1,25 @@
+{
+  "_descricao": "Estado inicial (baseline) antes da refatoracao pelo agente. Usado pelo sensor para impedir novos alertas de lint ou aumento de complexidade em funcoes existentes.",
+  "arquivo_alvo": "src/humanize/time.py",
+  "funcao_alvo": "precisedelta",
+  "complexidade_inicial_alvo": 26,
+  "complexidade_maxima_permitida": 10,
+  "alertas_ruff_iniciais": 0,
+  "complexidades_preexistentes_no_arquivo": {
+    "naturaldelta": 35,
+    "precisedelta": 26,
+    "naturalday": 8,
+    "_date_and_delta": 6,
+    "naturaltime": 6,
+    "naturaldate": 6,
+    "_suitable_minimum_unit": 5,
+    "_convert_aware_datetime": 4,
+    "_quotient_and_remainder": 3,
+    "_suppress_lower_units": 3,
+    "Unit": 3,
+    "_rounding_by_fmt": 2,
+    "__lt__": 2,
+    "_now": 1,
+    "_abs_timedelta": 1
+  }
+}

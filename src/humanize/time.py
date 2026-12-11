@@ -473,6 +473,126 @@ def _suppress_lower_units(min_unit: Unit, suppress: Iterable[Unit]) -> set[Unit]
     return suppress
 
 
+_CARRY_FACTORS: dict[Unit, int] = {
+    Unit.MILLISECONDS: 1_000,
+    Unit.SECONDS: 60,
+    Unit.MINUTES: 60,
+    Unit.HOURS: 24,
+    Unit.DAYS: 31,
+    Unit.MONTHS: 12,
+}
+
+_UNIT_FORMATS: dict[Unit, tuple[str, str]] = {
+    Unit.YEARS: ("%d year", "%d years"),
+    Unit.MONTHS: ("%d month", "%d months"),
+    Unit.DAYS: ("%d day", "%d days"),
+    Unit.HOURS: ("%d hour", "%d hours"),
+    Unit.MINUTES: ("%d minute", "%d minutes"),
+    Unit.SECONDS: ("%d second", "%d seconds"),
+    Unit.MILLISECONDS: ("%d millisecond", "%d milliseconds"),
+    Unit.MICROSECONDS: ("%d microsecond", "%d microseconds"),
+}
+
+
+def _split_units(
+    delta: dt.timedelta,
+    minimum_unit: Unit,
+    suppress: set[Unit],
+    format: str,
+) -> dict[Unit, float]:
+    """Split a timedelta into a value for each unit, from microseconds to years."""
+    days: float = delta.days
+    secs: float = delta.seconds
+    usecs: float = delta.microseconds
+
+    years, days = _quotient_and_remainder(
+        days, 365, Unit.YEARS, minimum_unit, suppress, format
+    )
+    months, days = _quotient_and_remainder(
+        days, 30.5, Unit.MONTHS, minimum_unit, suppress, format
+    )
+
+    secs = days * 24 * 3600 + secs
+    days, secs = _quotient_and_remainder(
+        secs, 24 * 3600, Unit.DAYS, minimum_unit, suppress, format
+    )
+
+    hours, secs = _quotient_and_remainder(
+        secs, 3600, Unit.HOURS, minimum_unit, suppress, format
+    )
+    minutes, secs = _quotient_and_remainder(
+        secs, 60, Unit.MINUTES, minimum_unit, suppress, format
+    )
+
+    usecs = secs * 1e6 + usecs
+    secs, usecs = _quotient_and_remainder(
+        usecs, 1e6, Unit.SECONDS, minimum_unit, suppress, format
+    )
+    msecs, usecs = _quotient_and_remainder(
+        usecs, 1000, Unit.MILLISECONDS, minimum_unit, suppress, format
+    )
+
+    return {
+        Unit.YEARS: years,
+        Unit.MONTHS: months,
+        Unit.DAYS: days,
+        Unit.HOURS: hours,
+        Unit.MINUTES: minutes,
+        Unit.SECONDS: secs,
+        Unit.MILLISECONDS: msecs,
+        Unit.MICROSECONDS: usecs,
+    }
+
+
+def _promote_overflow(values: dict[Unit, float], suppress: set[Unit]) -> None:
+    """Carry over units whose rounded value reaches the next higher unit."""
+    for lower_unit, factor in _CARRY_FACTORS.items():
+        higher_unit = Unit(lower_unit.value + 1)
+        if values[lower_unit] >= factor and higher_unit not in suppress:
+            values[lower_unit] -= factor
+            values[higher_unit] += 1
+
+
+def _format_unit(unit: Unit, value: float, minimum_unit: Unit, format: str) -> str:
+    """Format one unit value using the translated singular or plural text."""
+    import math
+
+    singular, plural = _UNIT_FORMATS[unit]
+    count = 2 if 1 < value < 2 else int(value)
+    text = _ngettext(singular, plural, count)
+    fraction = math.modf(value)[0]
+
+    if unit == minimum_unit and fraction > 0:
+        return text.replace("%d", format) % value
+
+    if unit == Unit.YEARS:
+        if fraction == 0:
+            value = int(value)
+        return text.replace("%d", "%s") % intcomma(value)
+
+    return text % value
+
+
+def _format_units(
+    values: dict[Unit, float], minimum_unit: Unit, format: str
+) -> list[str]:
+    """Build the formatted texts, from the largest unit down to the minimum unit."""
+    texts: list[str] = []
+    for unit in reversed(Unit):
+        value = values[unit]
+        if value > 0 or (not texts and unit == minimum_unit):
+            texts.append(_format_unit(unit, value, minimum_unit, format))
+        if unit != minimum_unit:
+            continue
+        # Integral years are rendered through the `intcomma` branch, which has
+        # always skipped the early termination, so any leftover lower units are
+        # still included.
+        if unit == Unit.YEARS and value == int(value):
+            continue
+        break
+    return texts
+
+
 def precisedelta(
     value: dt.timedelta | float | None,
     minimum_unit: str = "seconds",
@@ -551,133 +671,18 @@ def precisedelta(
 
     suppress_set = {Unit[s.upper()] for s in suppress}
 
-    # Find a suitable minimum unit (it can be greater than the one that the
-    # user gave us, if that one is suppressed).
-    min_unit = Unit[minimum_unit.upper()]
-    min_unit = _suitable_minimum_unit(min_unit, suppress_set)
-    del minimum_unit
-
-    # Expand the suppressed units list/set to include all the units
-    # that are below the minimum unit
+    # The minimum unit can be raised if the requested one is suppressed.
+    min_unit = _suitable_minimum_unit(Unit[minimum_unit.upper()], suppress_set)
     suppress_set = _suppress_lower_units(min_unit, suppress_set)
 
-    # handy aliases
-    days = delta.days
-    secs = delta.seconds
-    usecs = delta.microseconds
-
-    MILLISECONDS = Unit.MILLISECONDS
-    SECONDS = Unit.SECONDS
-    MINUTES = Unit.MINUTES
-    HOURS = Unit.HOURS
-    DAYS = Unit.DAYS
-    MONTHS = Unit.MONTHS
-    YEARS = Unit.YEARS
-
-    # Given DAYS compute YEARS and the remainder of DAYS as follows:
-    #   if YEARS is the minimum unit, we cannot use DAYS so
-    #   we will use a float for YEARS and 0 for DAYS:
-    #       years, days = years/days, 0
-    #
-    #   if YEARS is suppressed, use DAYS:
-    #       years, days = 0, days
-    #
-    #   otherwise:
-    #       years, days = divmod(years, days)
-    #
-    # The same applies for months, hours, minutes and milliseconds below
-    years, days = _quotient_and_remainder(
-        days, 365, YEARS, min_unit, suppress_set, format
-    )
-    months, days = _quotient_and_remainder(
-        days, 30.5, MONTHS, min_unit, suppress_set, format
-    )
-
-    secs = days * 24 * 3600 + secs
-    days, secs = _quotient_and_remainder(
-        secs, 24 * 3600, DAYS, min_unit, suppress_set, format
-    )
-
-    hours, secs = _quotient_and_remainder(
-        secs, 3600, HOURS, min_unit, suppress_set, format
-    )
-    minutes, secs = _quotient_and_remainder(
-        secs, 60, MINUTES, min_unit, suppress_set, format
-    )
-
-    usecs = secs * 1e6 + usecs
-    secs, usecs = _quotient_and_remainder(
-        usecs, 1e6, SECONDS, min_unit, suppress_set, format
-    )
-
-    msecs, usecs = _quotient_and_remainder(
-        usecs, 1000, MILLISECONDS, min_unit, suppress_set, format
-    )
-
-    # Due to rounding, it could be that a unit is high enough to be promoted to a higher
-    # unit. Example: 59.9 minutes was rounded to 60 minutes, and thus it should become 0
-    # minutes and one hour more.
-    if msecs >= 1_000 and SECONDS not in suppress_set:
-        msecs -= 1_000
-        secs += 1
-    if secs >= 60 and MINUTES not in suppress_set:
-        secs -= 60
-        minutes += 1
-    if minutes >= 60 and HOURS not in suppress_set:
-        minutes -= 60
-        hours += 1
-    if hours >= 24 and DAYS not in suppress_set:
-        hours -= 24
-        days += 1
-    # When adjusting we should not deal anymore with fractional days as all rounding has
-    # been already made. We promote 31 days to an extra month.
-    if days >= 31 and MONTHS not in suppress_set:
-        days -= 31
-        months += 1
-    if months >= 12 and YEARS not in suppress_set:
-        months -= 12
-        years += 1
-
-    fmts = [
-        ("%d year", "%d years", years),
-        ("%d month", "%d months", months),
-        ("%d day", "%d days", days),
-        ("%d hour", "%d hours", hours),
-        ("%d minute", "%d minutes", minutes),
-        ("%d second", "%d seconds", secs),
-        ("%d millisecond", "%d milliseconds", msecs),
-        ("%d microsecond", "%d microseconds", usecs),
-    ]
-
-    import math
-
-    texts: list[str] = []
-    for unit, fmt in zip(reversed(Unit), fmts):
-        singular_txt, plural_txt, fmt_value = fmt
-        if fmt_value > 0 or (not texts and unit == min_unit):
-            _fmt_value = 2 if 1 < fmt_value < 2 else int(fmt_value)
-            fmt_txt = _ngettext(singular_txt, plural_txt, _fmt_value)
-            if unit == min_unit and math.modf(fmt_value)[0] > 0:
-                fmt_txt = fmt_txt.replace("%d", format)
-            elif unit == YEARS:
-                if math.modf(fmt_value)[0] == 0:
-                    fmt_value = int(fmt_value)
-                fmt_txt = fmt_txt.replace("%d", "%s")
-                texts.append(fmt_txt % intcomma(fmt_value))
-                continue
-
-            texts.append(fmt_txt % fmt_value)
-
-        if unit == min_unit:
-            break
+    values = _split_units(delta, min_unit, suppress_set, format)
+    _promote_overflow(values, suppress_set)
+    texts = _format_units(values, min_unit, format)
 
     if len(texts) == 1:
         return texts[0]
 
-    head = ", ".join(texts[:-1])
-    tail = texts[-1]
-
-    return _("%s and %s") % (head, tail)
+    return _("%s and %s") % (", ".join(texts[:-1]), texts[-1])
 
 
 def _rounding_by_fmt(format: str, value: float) -> float | int:
